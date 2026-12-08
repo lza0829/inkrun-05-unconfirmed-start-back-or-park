@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS policy (
   exclusive_mode TEXT NOT NULL,
   jam_fate TEXT NOT NULL,
   cancel_releases INTEGER NOT NULL,
-  requeue_front INTEGER NOT NULL
+  requeue_front INTEGER NOT NULL,
+  half_leave_mode TEXT NOT NULL DEFAULT 'rollback'
 );
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -45,14 +46,59 @@ CREATE TABLE IF NOT EXISTS events (
   kind TEXT NOT NULL,
   detail TEXT NOT NULL
 );
+-- 半开确认席：点“开打”先弹席，确认成功才落真正的开打闩。
+-- mode 为开席时拍下的“未决打断口档”快照（rollback=退回排队 / hold=未决占机），
+-- 事后拨口档不回改旧席，保证两档语义不串。
+CREATE TABLE IF NOT EXISTS half_seats (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token TEXT NOT NULL UNIQUE,
+  job_id INTEGER NOT NULL,
+  head_id TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  session_id TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_half_seats_job ON half_seats(job_id);
+CREATE INDEX IF NOT EXISTS idx_half_seats_head_state ON half_seats(head_id, state);
+-- 占机档的未决占用台账：一条活动未决对应一个确认席、一笔作业、一个机头。
+-- 它不是开打独占闩（locks），只表示“确认席未决仍占机”。
+CREATE TABLE IF NOT EXISTS half_holds (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  seat_id INTEGER NOT NULL UNIQUE,
+  job_id INTEGER NOT NULL,
+  head_id TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT '未决',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  released_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_half_holds_head ON half_holds(head_id, state);
+CREATE INDEX IF NOT EXISTS idx_half_holds_job ON half_holds(job_id, state);
 """
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    """对旧库补列；全新库的 SCHEMA 已含新列，这里幂等。"""
+    cols = {r["name"] for r in con.execute("PRAGMA table_info(policy)").fetchall()}
+    if "half_leave_mode" not in cols:
+        con.execute(
+            "ALTER TABLE policy ADD COLUMN half_leave_mode TEXT NOT NULL DEFAULT 'rollback'"
+        )
 
 
 def connect() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=30)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=30000")
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.DatabaseError:
+        pass
     con.executescript(SCHEMA)
+    _migrate(con)
     return con
 
 
